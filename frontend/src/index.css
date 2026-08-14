@@ -1,0 +1,14 @@
+/* ABOUTME: Reset and root element styling. */
+/* ABOUTME: All component styling lives in App.css. */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+#root {
+  min-height: 100dvh;
+}
