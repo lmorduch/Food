@@ -1,0 +1,8 @@
+# ABOUTME: Railway deployment config.
+# ABOUTME: Railway auto-detects the Dockerfile — this just sets the health check.
+
+[deploy]
+healthcheckPath = "/health"
+healthcheckTimeout = 60
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 3
