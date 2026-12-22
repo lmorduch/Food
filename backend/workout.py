@@ -46,6 +46,25 @@ KM_PER_MILE = 1.609344
 # A strength session with no usable timing at all.
 ASSUMED_STRENGTH_MINUTES = 45.0
 
+# A measured duration is only worth trusting inside a plausible band. The
+# workout app reports the span between logged sets when a session was never
+# explicitly finished, so an abandoned one reads as either a few seconds (one
+# set logged) or most of a day (a set in the morning, another at night). The
+# MET equation turns both into confident nonsense: real synced data produced a
+# 300-minute "Legs + Delts" at 2362 kcal and a 0.2-minute squat day at 1.3.
+#
+# Outside the band the two directions are treated differently on purpose:
+#   too short -> report nothing. There is no evidence a session happened, and
+#               assuming 45 minutes would invent one.
+#   too long  -> assume. There are sets spanning hours, so he did train; only
+#               the timing is junk.
+# Erring low is the safe direction, because an overstated burn raises the
+# day's calorie budget.
+MIN_PLAUSIBLE_MINUTES = 5.0
+STRENGTH_MAX_PLAUSIBLE_MINUTES = 150.0
+# Cardio keeps a plain ceiling instead: an all-day ride is genuinely possible.
+MAX_CARDIO_MINUTES = 300.0
+
 
 def enabled() -> bool:
     return bool(WORKOUT_API_URL and WORKOUT_ADMIN_TOKEN)
@@ -111,15 +130,22 @@ def estimate_session_burn(session: dict, bodyweight_lb: float) -> dict:
 
     minutes = None
     basis = "duration"
+    # Distinguishes "no timing at all" from "timing we threw out as too short".
+    # The first may be assumed; the second may not.
+    rejected_short = False
 
     duration_seconds = session.get("duration_seconds") or cardio.get("duration_seconds")
     if duration_seconds:
-        minutes = float(duration_seconds) / 60.0
+        measured = float(duration_seconds) / 60.0
+        if measured < MIN_PLAUSIBLE_MINUTES:
+            rejected_short = True
+        else:
+            minutes = measured
 
     if is_cardio:
         activity = (cardio.get("activity") or "other").strip().lower()
         met = CARDIO_METS.get(activity, CARDIO_METS["other"])
-        if minutes is None:
+        if minutes is None and not rejected_short:
             minutes = _minutes_from_distance(
                 activity, cardio.get("distance"), cardio.get("distance_unit")
             )
@@ -129,7 +155,9 @@ def estimate_session_burn(session: dict, bodyweight_lb: float) -> dict:
         met = STRENGTH_MET
         activity = "strength"
         label = session.get("day_focus") or session.get("day_name_label") or "Lifting"
-        if minutes is None:
+        if minutes is not None and minutes > STRENGTH_MAX_PLAUSIBLE_MINUTES:
+            minutes = None
+        if minutes is None and not rejected_short:
             minutes = ASSUMED_STRENGTH_MINUTES
             basis = "assumed"
 
@@ -144,8 +172,8 @@ def estimate_session_burn(session: dict, bodyweight_lb: float) -> dict:
             "basis": "unknown",
         }
 
-    # Cap absurd spans — an unfinished session can otherwise "run" for days.
-    minutes = min(minutes, 300.0)
+    # Strength is already inside the band by here; this is cardio's ceiling.
+    minutes = min(minutes, MAX_CARDIO_MINUTES)
     kcal = met * 3.5 * kg / 200.0 * minutes
 
     return {
