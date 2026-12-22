@@ -4,6 +4,7 @@
 import logging
 import os
 import uuid
+import datetime as dt
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from pathlib import Path
@@ -482,7 +483,35 @@ class LogEntryPatch(BaseModel):
     unit: Optional[str] = None
     serving_id: Optional[int] = None
     meal: Optional[str] = None
-    date: Optional[date] = None
+    # dt.date, not date: in `date: Optional[date] = None` Python binds the class
+    # attribute `date = None` BEFORE it evaluates the annotation, so `date`
+    # resolves to None and the field silently becomes Optional[NoneType] —
+    # which rejects every real date with "Input should be None". A string
+    # annotation does not help; it resolves in the same class namespace.
+    date: Optional[dt.date] = None
+
+
+class QuickLogIn(BaseModel):
+    """A portion logged by description, with no row in the food database.
+
+    Macros are for the PORTION AS EATEN, not per 100 g. That is how a photo or
+    a sentence describes food ("a burrito, about 800 kcal"), and it avoids
+    inventing a per-100 g figure nobody measured. grams is optional because the
+    weight of a restaurant meal is usually unknown; 0 means "not weighed".
+    """
+    name: str
+    date: date
+    meal: str = "snack"
+    brand: Optional[str] = None
+    grams: float = Field(default=0, ge=0, le=100000)
+    kcal: float = Field(default=0, ge=0)
+    protein: float = Field(default=0, ge=0)
+    carbs: float = Field(default=0, ge=0)
+    fat: float = Field(default=0, ge=0)
+    fiber: float = Field(default=0, ge=0)
+    sugar: float = Field(default=0, ge=0)
+    sat_fat: float = Field(default=0, ge=0)
+    sodium: float = Field(default=0, ge=0)
 
 
 def _write_entry(conn, user_id: int, food: dict, body, entry_id: Optional[int] = None) -> dict:
@@ -511,6 +540,42 @@ def _write_entry(conn, user_id: int, food: dict, body, entry_id: Optional[int] =
                kcal=%s, protein=%s, carbs=%s, fat=%s, fiber=%s, sugar=%s, sat_fat=%s, sodium=%s
            WHERE id=%s AND user_id=%s RETURNING *""",
         (*params, entry_id, user_id),
+    ).fetchone()
+
+
+def _rewrite_inline_entry(conn, user_id: int, existing: dict, body) -> dict:
+    """Patch an entry that has no food row behind it.
+
+    Covers both a quick log (never had one) and an entry whose food was later
+    removed. In both cases the stored snapshot is the only record of what was
+    eaten, so a portion change rescales it proportionally instead of
+    re-deriving it from a food that is not there.
+    """
+    if body.unit is not None and body.unit != existing["unit"]:
+        raise HTTPException(409, "This entry has no food behind it, so its unit cannot change")
+    if body.serving_id is not None:
+        raise HTTPException(409, "This entry has no food behind it, so it has no servings")
+
+    meal = body.meal or existing["meal"]
+    if meal not in MEALS:
+        raise HTTPException(400, f"meal must be one of {', '.join(MEALS)}")
+
+    amount = body.amount if body.amount is not None else existing["amount"]
+    # Guard against a zero stored amount, which would make the ratio undefined.
+    factor = (amount / existing["amount"]) if existing["amount"] else 1.0
+    scaled = {field: round(existing[field] * factor, 2) for field in MACRO_FIELDS}
+
+    return conn.execute(
+        """UPDATE log_entries SET date=%s, meal=%s, amount=%s, grams=%s,
+               kcal=%s, protein=%s, carbs=%s, fat=%s, fiber=%s, sugar=%s, sat_fat=%s, sodium=%s
+           WHERE id=%s AND user_id=%s RETURNING *""",
+        (
+            body.date or existing["date"], meal, amount,
+            round(existing["grams"] * factor, 2),
+            scaled["kcal"], scaled["protein"], scaled["carbs"], scaled["fat"],
+            scaled["fiber"], scaled["sugar"], scaled["sat_fat"], scaled["sodium"],
+            existing["id"], user_id,
+        ),
     ).fetchone()
 
 
@@ -593,6 +658,39 @@ def add_entry(body: LogEntryIn, current_user: dict = Depends(get_current_user)):
         return _write_entry(conn, user_id, food, body)
 
 
+@app.post("/api/log/quick", status_code=201)
+def quick_log(body: QuickLogIn, current_user: dict = Depends(get_current_user)):
+    """Log a portion by description, without creating a food row for it.
+
+    For the things a food database is no help with: a restaurant burrito, a
+    friend's cooking, a photo of a plate. food_id stays NULL and the macro
+    columns carry the whole entry — which is already what they do for every
+    other row, since every log entry is a snapshot.
+
+    Deliberately not a custom food: saving one of these per meal would fill the
+    Foods list with things never eaten twice. Use POST /api/foods for a staple.
+    """
+    if not body.name.strip():
+        raise HTTPException(400, "Name is required")
+    if body.meal not in MEALS:
+        raise HTTPException(400, f"meal must be one of {', '.join(MEALS)}")
+
+    with get_conn() as conn:
+        return conn.execute(
+            """INSERT INTO log_entries (user_id, date, meal, food_id, food_name, brand,
+                                        amount, unit, serving_id, grams,
+                                        kcal, protein, carbs, fat, fiber, sugar, sat_fat, sodium)
+               VALUES (%s,%s,%s,NULL,%s,%s,1,'serving',NULL,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+               RETURNING *""",
+            (
+                _uid(current_user), body.date, body.meal, body.name.strip(), body.brand,
+                body.grams,
+                body.kcal, body.protein, body.carbs, body.fat,
+                body.fiber, body.sugar, body.sat_fat, body.sodium,
+            ),
+        ).fetchone()
+
+
 @app.patch("/api/log/{entry_id}")
 def update_entry(entry_id: int, body: LogEntryPatch, current_user: dict = Depends(get_current_user)):
     user_id = _uid(current_user)
@@ -603,7 +701,7 @@ def update_entry(entry_id: int, body: LogEntryPatch, current_user: dict = Depend
         if not existing:
             raise HTTPException(404, "Entry not found")
         if existing["food_id"] is None:
-            raise HTTPException(409, "The food behind this entry no longer exists")
+            return _rewrite_inline_entry(conn, user_id, existing, body)
 
         merged = LogEntryIn(
             food_id=existing["food_id"],
